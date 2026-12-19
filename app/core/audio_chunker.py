@@ -102,15 +102,17 @@ class AudioChunker:
             # Case 2: True temporal overlap at chunk boundary (cue.start_ms < prev.end_ms)
             # Only applies when cues actually collide in time, NEVER to separate consecutive cues!
             if cue.start_ms < prev.end_ms:
-                # If they start virtually simultaneously (< 1000ms apart) and one is an exact full subphrase of the other:
-                if start_diff < 1000 and clean_cue and clean_prev:
-                    w_cue = clean_cue.split()
-                    w_prev = clean_prev.split()
-                    # Boundary truncation: e.g. "hello ladies and" vs "hello ladies and gentlemen"
-                    if " ".join(w_cue) in " ".join(w_prev):
+                w_cue = clean_cue.split()
+                w_prev = clean_prev.split()
+
+                # Exact full subphrase containment during temporal overlap (even if start_diff >= 1000ms)
+                if w_cue and w_prev:
+                    prev_str = " ".join(w_prev)
+                    cue_str = " ".join(w_cue)
+                    if cue_str in prev_str:
                         prev.end_ms = max(prev.end_ms, cue.end_ms)
                         continue
-                    elif " ".join(w_prev) in " ".join(w_cue):
+                    elif prev_str in cue_str:
                         prev.text = cue.text
                         prev.end_ms = max(prev.end_ms, cue.end_ms)
                         continue
@@ -130,13 +132,24 @@ class AudioChunker:
                     prev.end_ms = max(prev.end_ms, cue.end_ms)
                     continue
 
+                # High word-overlap duplicate tail (e.g. "I'm just thinking about the neighbors around..."
+                # vs "The neighbors around, what they might think.")
+                if len(w_cue) >= 3 and len(w_prev) >= 3:
+                    w_prev_tail = set(w_prev[-len(w_cue) - 2:])
+                    overlap_ratio = sum(1 for w in w_cue if w in w_prev_tail) / len(w_cue)
+                    if overlap_ratio >= 0.80:
+                        prev.end_ms = max(prev.end_ms, cue.end_ms)
+                        continue
+
                 # Non-duplicate overlapping boundary: clamp timestamps so they do not collide
                 if cue.end_ms > prev.end_ms:
                     cue.start_ms = prev.end_ms
                 else:
+                    # Cue is completely inside prev's timespan and was not a duplicate
                     prev.end_ms = cue.start_ms
 
-            if cue.end_ms > cue.start_ms:
+            # Drop degenerate flash cues (< 200ms) created by boundary clamping
+            if cue.end_ms - cue.start_ms >= 200:
                 merged.append(cue)
 
         # Filter out any hallucinated cues and re-index all cues monotonically

@@ -5,6 +5,7 @@ and half-spaces (نیم‌فاصله) while strictly preserving cue timestamps.
 """
 
 from __future__ import annotations
+from difflib import SequenceMatcher
 import json
 import logging
 import re
@@ -190,13 +191,13 @@ class SubtitleRefinerService:
         self,
         cues: List[SubtitleCue],
         language: str = "en",
-        batch_size: int = 200,
+        batch_size: int = 50,
         progress_callback: Optional[Callable[[str, int], None]] = None,
         cancel_token: Optional[Any] = None
     ) -> List[SubtitleCue]:
         """
         Refine subtitle cues text using Llama 3.3 70B LLM in batches.
-        Strictly preserves original timestamps and cue counts.
+        Strictly preserves original timestamps, cue counts, and index alignment.
         """
         if not cues:
             return cues
@@ -206,7 +207,7 @@ class SubtitleRefinerService:
         batches = [cues[i:i + batch_size] for i in range(0, total_cues, batch_size)]
         total_batches = len(batches)
 
-        logger.info(f"Refining {total_cues} subtitle cues with {self.model_id} across {total_batches} batches...")
+        logger.info(f"Refining {total_cues} subtitle cues with {self.model_id} across {total_batches} batches (batch_size={batch_size})...")
 
         for b_idx, batch in enumerate(batches, 1):
             if cancel_token and getattr(cancel_token, "is_cancelled", False):
@@ -220,6 +221,7 @@ class SubtitleRefinerService:
                 )
 
             # Build line-by-line input
+            batch_indices = {c.index for c in batch}
             lines = [f"[{c.index}] {c.text.strip()}" for c in batch]
             user_prompt = "\n".join(lines)
 
@@ -227,10 +229,43 @@ class SubtitleRefinerService:
                 raw_output = self._execute_llm_request(system_prompt, user_prompt, cancel_token=cancel_token)
                 refined_map = self._parse_llm_output(raw_output)
 
-                # Update cues with refined text
+                # Keep only indices belonging to this batch
+                scoped_map = {k: v.strip() for k, v in refined_map.items() if k in batch_indices and v.strip()}
+
+                # Guard against LLM index shifting: compare similarity between original and refined cues
+                accepted: Dict[int, str] = {}
+                mismatches = 0
+                checked = 0
                 for c in batch:
-                    if c.index in refined_map and refined_map[c.index].strip():
-                        c.text = refined_map[c.index].strip()
+                    cand = scoped_map.get(c.index)
+                    if not cand:
+                        continue
+                    orig = c.text.strip()
+                    orig_norm = re.sub(r"[^\w\s]", "", orig.lower()).strip()
+                    cand_norm = re.sub(r"[^\w\s]", "", cand.lower()).strip()
+                    if not orig_norm or not cand_norm:
+                        continue
+                    sim = SequenceMatcher(None, orig_norm, cand_norm).ratio()
+                    if len(orig_norm.split()) >= 2:
+                        checked += 1
+                        if sim < 0.30:
+                            mismatches += 1
+                            continue
+                    elif sim < 0.25:
+                        continue
+                    accepted[c.index] = cand
+
+                if checked >= 3 and mismatches >= 2 and (mismatches / checked) > 0.30:
+                    logger.warning(
+                        f"Batch {b_idx} LLM refinement rejected due to suspected index shift "
+                        f"({mismatches}/{checked} mismatched cues). Keeping original text."
+                    )
+                    continue
+
+                # Update cues with validated refined text
+                for c in batch:
+                    if c.index in accepted:
+                        c.text = accepted[c.index]
 
             except Exception as e:
                 logger.warning(f"Batch {b_idx} LLM refinement skipped due to error: {e}")
@@ -254,11 +289,19 @@ class SubtitleRefinerService:
             if not line:
                 continue
 
-            # Match [1] text, **[1] text**, [1]: text, or 1. text
-            m = re.search(r'\[?(\d+)\]?[:.]?\s*\**\s*([^*()\n]+?)\s*\**(?:\s*\(.*?\))?$', line)
+            # Ignore explanatory notes like '*(Correction: ...)*'
+            if line.startswith("*(") or line.startswith("("):
+                continue
+
+            # Match anchored '[1] text', '**[1] text**', '[1]: text', or '1. text'
+            m = re.match(r'^[\*\-\s]*\[(\d+)\]\s*[:.\-]?\s*(.+?)\s*$', line)
+            if not m:
+                m = re.match(r'^[\*\-\s]*(\d+)[:.]\s+(.+?)\s*$', line)
             if m:
                 idx = int(m.group(1))
                 val = m.group(2).strip().strip('*').strip()
+                # Strip trailing inline markdown note only if it is clearly editorial, e.g. '*(...)*'
+                val = re.sub(r'\s*\*\([^)]*\)\*\s*$', '', val).strip()
                 if val:
                     result[idx] = val
         return result

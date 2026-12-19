@@ -253,16 +253,22 @@ class FFmpegService:
         out_filename = f"audio_{uuid.uuid4().hex[:8]}_{int(start_seconds)}_{int(duration_seconds)}.{output_format}"
         out_path = CACHE_DIR / out_filename
 
-        # Build ffmpeg extraction command with compression
-        cmd = [
-            self.ffmpeg_path,
-            "-y",  # overwrite
-            "-ss", f"{start_seconds:.3f}",
-            "-i", str(video),
+        # Build ffmpeg extraction command with sample-accurate seeking
+        # Hybrid seek: fast-seek close before -i, then decode accurately after -i
+        cmd = [self.ffmpeg_path, "-y"]
+        if start_seconds > 5.0:
+            fast_ss = start_seconds - 5.0
+            cmd.extend(["-ss", f"{fast_ss:.3f}", "-i", str(video), "-ss", "5.000"])
+        elif start_seconds > 0.0:
+            cmd.extend(["-i", str(video), "-ss", f"{start_seconds:.3f}"])
+        else:
+            cmd.extend(["-i", str(video)])
+
+        cmd.extend([
             "-t", f"{duration_seconds:.3f}",
             "-vn",  # no video
             "-sn",  # no subtitles
-        ]
+        ])
 
         if output_format == "mp3":
             cmd.extend([
@@ -337,6 +343,97 @@ class FFmpegService:
         size_kb = out_path.stat().st_size / 1024
         logger.info(f"Extracted audio ready: {out_path.name} ({size_kb:.1f} KB)")
         return out_path
+
+    def slice_wav_to_mp3(
+        self,
+        master_wav_path: Path | str,
+        rel_start_seconds: float,
+        duration_seconds: float,
+        bitrate: str = "128k",
+        sample_rate: int = 16000,
+        channels: int = 1,
+        cancel_token: Optional[Any] = None
+    ) -> Path:
+        """
+        Slice an exact sample-accurate window from a master PCM WAV file
+        and encode it to MP3 for upload. Eliminates video keyframe-seek drift across chunks.
+        """
+        import uuid
+        import wave
+
+        master = Path(master_wav_path)
+        if not master.exists():
+            raise FileNotFoundError(f"Master WAV file not found: {master}")
+
+        temp_wav = CACHE_DIR / f"slice_{uuid.uuid4().hex[:8]}_{int(rel_start_seconds)}_{int(duration_seconds)}.wav"
+        out_mp3 = temp_wav.with_suffix(".mp3")
+
+        try:
+            with wave.open(str(master), "rb") as src:
+                sr = src.getframerate()
+                n_channels = src.getnchannels()
+                sampwidth = src.getsampwidth()
+                total_frames = src.getnframes()
+
+                start_frame = max(0, min(total_frames, int(round(rel_start_seconds * sr))))
+                n_frames = max(0, min(total_frames - start_frame, int(round(duration_seconds * sr))))
+                if n_frames <= 0:
+                    raise RuntimeError(f"Empty audio slice requested at {rel_start_seconds:.2f}s (+{duration_seconds:.2f}s).")
+
+                src.setpos(start_frame)
+                frames = src.readframes(n_frames)
+
+            with wave.open(str(temp_wav), "wb") as dst:
+                dst.setnchannels(n_channels)
+                dst.setsampwidth(sampwidth)
+                dst.setframerate(sr)
+                dst.writeframes(frames)
+
+            if cancel_token and getattr(cancel_token, "is_cancelled", False):
+                raise RuntimeError("Audio slicing cancelled by user.")
+
+            cmd = [
+                self.ffmpeg_path,
+                "-y",
+                "-i", str(temp_wav),
+                "-vn",
+                "-acodec", "libmp3lame",
+                "-b:a", str(bitrate),
+                "-ar", str(sample_rate),
+                "-ac", str(channels),
+                str(out_mp3),
+            ]
+            res = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=_SUBPROCESS_FLAGS,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(f"FFmpeg MP3 encode failed (code {res.returncode}): {res.stderr}")
+            if not out_mp3.exists() or out_mp3.stat().st_size == 0:
+                raise RuntimeError("FFmpeg completed but sliced MP3 file is empty or missing.")
+
+            size_kb = out_mp3.stat().st_size / 1024
+            logger.info(f"Sliced chunk ready: {out_mp3.name} ({size_kb:.1f} KB) [{rel_start_seconds:.2f}s +{duration_seconds:.2f}s]")
+            return out_mp3
+        except Exception:
+            if out_mp3.exists():
+                try:
+                    out_mp3.unlink()
+                except Exception:
+                    pass
+            raise
+        finally:
+            if temp_wav.exists():
+                try:
+                    temp_wav.unlink()
+                except Exception:
+                    pass
 
     def compress_audio_file(
         self,

@@ -186,8 +186,24 @@ class ASRService:
 
                 total_chunks = len(chunk_specs)
                 chunk_min_str = f"{chunk_length / 60.0:.1f}".rstrip("0").rstrip(".")
+                report(f"Extracting master audio track for accurate slicing ({time_range.start_minutes:.2f}m to {time_range.end_minutes:.2f}m)...", 12)
+                self.db.update_job_status(job_id, JobStatus.EXTRACTING)
+
+                # Extract full requested audio range once as sample-accurate 16kHz mono PCM WAV
+                # so individual chunk slices never drift due to repeated video keyframe seeking.
+                self.resource_ctrl.throttle_if_needed(is_local_cpu_intensive=True)
+                extracted_audio = self.ffmpeg.extract_audio_segment(
+                    video_path=video,
+                    start_seconds=time_range.start_seconds,
+                    duration_seconds=segment_duration,
+                    output_format="wav",
+                    sample_rate=16000,
+                    channels=1,
+                    cancel_token=cancel_token
+                )
+                self.db.update_job_status(job_id, JobStatus.TRANSCRIBING, extracted_audio_path=str(extracted_audio))
+
                 report(f"Splitting into {total_chunks} audio chunks (~{chunk_min_str} min each)...", 15)
-                self.db.update_job_status(job_id, JobStatus.TRANSCRIBING)
 
                 for idx, (actual_st, actual_end, rel_st, rel_end) in enumerate(chunk_specs, 1):
                     if cancel_token and getattr(cancel_token, "is_cancelled", False):
@@ -197,12 +213,11 @@ class ASRService:
                     percent = 15 + int((idx / total_chunks) * 70)
                     report(f"Transcribing chunk {idx}/{total_chunks} [{actual_st/60.0:.2f}m - {actual_end/60.0:.2f}m]...", percent)
 
-                    # Extract chunk audio
-                    chunk_audio = self.ffmpeg.extract_audio_segment(
-                        video_path=video,
-                        start_seconds=actual_st,
+                    # Slice sample-accurate window from master WAV and encode to MP3
+                    chunk_audio = self.ffmpeg.slice_wav_to_mp3(
+                        master_wav_path=extracted_audio,
+                        rel_start_seconds=rel_st,
                         duration_seconds=chunk_dur,
-                        output_format="mp3",
                         bitrate="128k",
                         sample_rate=16000,
                         channels=1,

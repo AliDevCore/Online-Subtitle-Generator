@@ -114,3 +114,18 @@ def test_chunk_boundary_truncation_merge():
     assert merged[0].end_ms == 301000
     assert merged[1].text == "Next sentence"
 
+
+def test_chunk_boundary_tail_overlap_and_flash_drop():
+    """Verify high-overlap duplicate tail cues merge instead of creating 60ms flashes."""
+    chunk1_cues = [
+        SubtitleCue(1, 892860, 895500, "I'm just thinking about the neighbors around and what they might think.")
+    ]
+    chunk2_cues = [
+        SubtitleCue(1, 894000, 895560, "The neighbors around, what they might think."),
+        SubtitleCue(2, 896060, 897800, "Your neighbors are at work.")
+    ]
+    merged = AudioChunker.reconcile_and_merge_cues([chunk1_cues, chunk2_cues])
+    assert len(merged) == 2
+    assert merged[0].end_ms == 895560
+    assert merged[1].text == "Your neighbors are at work."
+

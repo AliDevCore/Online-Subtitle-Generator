@@ -96,3 +96,42 @@ def test_refiner_fallback_on_network_failure(mock_post):
         refined = refiner.refine_cues(cues, language="en")
         assert len(refined) == 1
         assert refined[0].text == "Original Text"
+
+
+@patch("requests.post")
+def test_refiner_rejects_shifted_batch(mock_post):
+    """If the LLM shifts cue texts across indices, discard the batch and keep originals."""
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.json.return_value = {
+        "success": True,
+        "result": {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            "[1] Something completely unrelated about weather tomorrow\n"
+                            "[2] Buying groceries at the supermarket downtown\n"
+                            "[3] Running a marathon next summer in Paris\n"
+                        )
+                    }
+                }
+            ]
+        }
+    }
+    mock_post.return_value = resp
+
+    cf_accounts = [{"index": 1, "account_id": "acct_test", "api_key": "tok_test", "configured": True}]
+    with patch("app.core.credential_manager.CredentialManager.get_cloudflare_accounts", return_value=cf_accounts):
+        refiner = SubtitleRefinerService()
+        cues = [
+            SubtitleCue(index=1, start_ms=0, end_ms=2000, text="Hello my friend how are you"),
+            SubtitleCue(index=2, start_ms=2100, end_ms=4000, text="Please turn on the bedroom lights"),
+            SubtitleCue(index=3, start_ms=4100, end_ms=6000, text="We should leave before it gets dark"),
+        ]
+        refined = refiner.refine_cues(cues, language="en")
+        assert [c.text for c in refined] == [
+            "Hello my friend how are you",
+            "Please turn on the bedroom lights",
+            "We should leave before it gets dark",
+        ]
