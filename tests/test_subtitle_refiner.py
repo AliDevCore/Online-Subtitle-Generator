@@ -135,3 +135,54 @@ def test_refiner_rejects_shifted_batch(mock_post):
             "Please turn on the bedroom lights",
             "We should leave before it gets dark",
         ]
+
+
+@patch("requests.post")
+def test_refiner_parallel_batches_preserve_order_and_spread_accounts(mock_post):
+    """Parallel batches must route to distinct accounts and never mix up cue indices or timestamps."""
+    import time as _time
+
+    called_urls = []
+
+    def fake_post(url, headers=None, json=None, timeout=120):
+        called_urls.append(url)
+        user_msg = json["messages"][1]["content"]
+        # Delay batch 1 so batch 2 finishes first (out-of-order completion)
+        if "[1]" in user_msg:
+            _time.sleep(0.05)
+        out_lines = []
+        for line in user_msg.splitlines():
+            out_lines.append(line.replace("teh", "the"))
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "success": True,
+            "result": {"choices": [{"message": {"content": "\n".join(out_lines)}}]}
+        }
+        return resp
+
+    mock_post.side_effect = fake_post
+    cf_accounts = [
+        {"index": 1, "account_id": "acct_one_1234567890", "api_key": "tok1_1234567890", "configured": True},
+        {"index": 2, "account_id": "acct_two_1234567890", "api_key": "tok2_1234567890", "configured": True},
+    ]
+
+    with patch("app.core.credential_manager.CredentialManager.get_cloudflare_accounts", return_value=cf_accounts):
+        refiner = SubtitleRefinerService()
+        cues = [
+            SubtitleCue(index=1, start_ms=0, end_ms=1000, text="This is teh first line"),
+            SubtitleCue(index=2, start_ms=1100, end_ms=2000, text="This is teh second line"),
+            SubtitleCue(index=3, start_ms=2100, end_ms=3000, text="This is teh third line"),
+            SubtitleCue(index=4, start_ms=3100, end_ms=4000, text="This is teh fourth line"),
+        ]
+        refined = refiner.refine_cues(cues, language="en", batch_size=2)
+        assert [c.index for c in refined] == [1, 2, 3, 4]
+        assert [c.start_ms for c in refined] == [0, 1100, 2100, 3100]
+        assert [c.text for c in refined] == [
+            "This is the first line",
+            "This is the second line",
+            "This is the third line",
+            "This is the fourth line",
+        ]
+        assert any("acct_one_1234567890" in u for u in called_urls)
+        assert any("acct_two_1234567890" in u for u in called_urls)

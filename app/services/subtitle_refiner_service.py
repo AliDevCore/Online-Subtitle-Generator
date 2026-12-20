@@ -5,10 +5,12 @@ and half-spaces (نیم‌فاصله) while strictly preserving cue timestamps.
 """
 
 from __future__ import annotations
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from difflib import SequenceMatcher
 import json
 import logging
 import re
+import threading
 import time
 from typing import List, Optional, Callable, Any, Dict
 import requests
@@ -23,6 +25,7 @@ CLOUDFLARE_API_BASE = "https://api.cloudflare.com/client/v4/accounts"
 DEFAULT_REFINER_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 
 # Re-use quota cooldown tracking from provider level
+_LLM_LOCK = threading.Lock()
 _LLM_EXHAUSTED_UNTIL: Dict[int, float] = {}
 _LLM_INVALID_ACCOUNTS: set[int] = set()
 
@@ -41,16 +44,17 @@ class SubtitleRefinerService:
         self,
         system_prompt: str,
         user_prompt: str,
-        cancel_token: Optional[Any] = None
+        cancel_token: Optional[Any] = None,
+        preferred_account_index: Optional[int] = None
     ) -> str:
-        """Call Cloudflare Workers AI LLM with multi-account rotation and quota failover."""
+        """Call Cloudflare Workers AI LLM with thread-safe multi-account rotation and quota failover."""
         global _LLM_EXHAUSTED_UNTIL, _LLM_INVALID_ACCOUNTS
 
         all_accounts = [a for a in CredentialManager.get_cloudflare_accounts() if a.get("configured")]
         if not all_accounts:
             raise ValueError("No valid Cloudflare accounts configured.")
 
-        active_idx = get_active_account_index()
+        active_idx = preferred_account_index if preferred_account_index is not None else get_active_account_index()
         sorted_accounts = sorted(
             all_accounts,
             key=lambda a: (0 if a["index"] == active_idx else (1 if a["index"] > active_idx else 2), a["index"])
@@ -75,12 +79,12 @@ class SubtitleRefinerService:
                     raise RuntimeError("Operation cancelled by user.")
 
                 idx = acct["index"]
-                if idx in _LLM_INVALID_ACCOUNTS:
-                    continue
-
                 now = time.time()
-                if idx in _LLM_EXHAUSTED_UNTIL and now < _LLM_EXHAUSTED_UNTIL[idx]:
-                    continue
+                with _LLM_LOCK:
+                    if idx in _LLM_INVALID_ACCOUNTS:
+                        continue
+                    if idx in _LLM_EXHAUSTED_UNTIL and now < _LLM_EXHAUSTED_UNTIL[idx]:
+                        continue
 
                 acct_id = acct["account_id"]
                 token = acct["api_key"]
@@ -103,7 +107,11 @@ class SubtitleRefinerService:
                         continue
 
                     if data.get("success", False) or "result" in data:
-                        set_active_account_index(idx)
+                        with _LLM_LOCK:
+                            if preferred_account_index is None:
+                                set_active_account_index(idx)
+                            if idx in _LLM_EXHAUSTED_UNTIL:
+                                del _LLM_EXHAUSTED_UNTIL[idx]
                         res = data.get("result", {})
                         if isinstance(res, dict):
                             choices = res.get("choices", [])
@@ -117,18 +125,21 @@ class SubtitleRefinerService:
                         errors = data.get("errors", [])
                         err_msg = "; ".join(e.get("message", "") for e in errors)
                         if "neuron" in err_msg.lower() or "limit" in err_msg.lower():
-                            _LLM_EXHAUSTED_UNTIL[idx] = time.time() + 43200
+                            with _LLM_LOCK:
+                                _LLM_EXHAUSTED_UNTIL[idx] = time.time() + 43200
                             continue
                         else:
                             logger.warning(f"LLM error on Account #{idx}: {err_msg}")
                             continue
 
                 elif resp.status_code == 429:
-                    _LLM_EXHAUSTED_UNTIL[idx] = time.time() + 43200
+                    with _LLM_LOCK:
+                        _LLM_EXHAUSTED_UNTIL[idx] = time.time() + 43200
                     continue
 
                 elif resp.status_code in (401, 403):
-                    _LLM_INVALID_ACCOUNTS.add(idx)
+                    with _LLM_LOCK:
+                        _LLM_INVALID_ACCOUNTS.add(idx)
                     continue
 
             cycle += 1
@@ -207,26 +218,29 @@ class SubtitleRefinerService:
         batches = [cues[i:i + batch_size] for i in range(0, total_cues, batch_size)]
         total_batches = len(batches)
 
-        logger.info(f"Refining {total_cues} subtitle cues with {self.model_id} across {total_batches} batches (batch_size={batch_size})...")
+        cf_account_indices = [a["index"] for a in CredentialManager.get_cloudflare_accounts() if a.get("configured")]
+        max_workers = min(total_batches, max(1, len(cf_account_indices)), 6)
 
-        for b_idx, batch in enumerate(batches, 1):
+        logger.info(
+            f"Refining {total_cues} subtitle cues with {self.model_id} across {total_batches} batches "
+            f"(batch_size={batch_size}, workers={max_workers})..."
+        )
+
+        def _process_batch(b_idx: int, batch: List[SubtitleCue], preferred_acct: Optional[int]) -> Dict[int, str]:
             if cancel_token and getattr(cancel_token, "is_cancelled", False):
                 raise RuntimeError("Operation cancelled by user.")
 
-            pct = 85 + int((b_idx / total_batches) * 12)
-            if progress_callback:
-                progress_callback(
-                    f"Refining subtitles with Llama 3.3 70B [Batch {b_idx}/{total_batches}]...",
-                    pct
-                )
-
-            # Build line-by-line input
             batch_indices = {c.index for c in batch}
             lines = [f"[{c.index}] {c.text.strip()}" for c in batch]
             user_prompt = "\n".join(lines)
 
             try:
-                raw_output = self._execute_llm_request(system_prompt, user_prompt, cancel_token=cancel_token)
+                raw_output = self._execute_llm_request(
+                    system_prompt,
+                    user_prompt,
+                    cancel_token=cancel_token,
+                    preferred_account_index=preferred_acct
+                )
                 refined_map = self._parse_llm_output(raw_output)
 
                 # Keep only indices belonging to this batch
@@ -260,16 +274,51 @@ class SubtitleRefinerService:
                         f"Batch {b_idx} LLM refinement rejected due to suspected index shift "
                         f"({mismatches}/{checked} mismatched cues). Keeping original text."
                     )
-                    continue
+                    return {}
 
-                # Update cues with validated refined text
-                for c in batch:
-                    if c.index in accepted:
-                        c.text = accepted[c.index]
-
+                return accepted
             except Exception as e:
                 logger.warning(f"Batch {b_idx} LLM refinement skipped due to error: {e}")
-                # Fallback to original cues for this batch
+                return {}
+
+        accepted_all: Dict[int, str] = {}
+        if max_workers <= 1:
+            for b_idx, batch in enumerate(batches, 1):
+                pct = 85 + int((b_idx / total_batches) * 12)
+                if progress_callback:
+                    progress_callback(
+                        f"Refining subtitles with Llama 3.3 70B [Batch {b_idx}/{total_batches}]...",
+                        pct
+                    )
+                pref = cf_account_indices[0] if cf_account_indices else None
+                accepted_all.update(_process_batch(b_idx, batch, pref))
+        else:
+            completed_count = 0
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                future_to_idx = {}
+                for b_idx, batch in enumerate(batches, 1):
+                    pref = cf_account_indices[(b_idx - 1) % len(cf_account_indices)]
+                    fut = executor.submit(_process_batch, b_idx, batch, pref)
+                    future_to_idx[fut] = b_idx
+
+                try:
+                    for fut in as_completed(future_to_idx):
+                        accepted_all.update(fut.result())
+                        completed_count += 1
+                        pct = 85 + int((completed_count / total_batches) * 12)
+                        if progress_callback:
+                            progress_callback(
+                                f"Refined batch {completed_count}/{total_batches} with Llama 3.3 70B [parallel]...",
+                                pct
+                            )
+                except Exception:
+                    for f in future_to_idx:
+                        f.cancel()
+                    raise
+
+        for c in cues:
+            if c.index in accepted_all:
+                c.text = accepted_all[c.index]
 
         return cues
 

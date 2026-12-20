@@ -104,3 +104,25 @@ def test_cloudflare_language_payload(mock_post, tmp_path):
         payload_auto = call_kwargs_auto["json"]
         assert "language" not in payload_auto
 
+
+@patch("requests.post")
+def test_cloudflare_preferred_account_routing(mock_post, tmp_path):
+    """Verify preferred_account_index routes parallel chunk requests to distinct accounts."""
+    mock_audio = tmp_path / "test_pref.mp3"
+    mock_audio.write_bytes(b"DUMMYAUDIOBYTES")
+
+    resp_200 = MagicMock()
+    resp_200.status_code = 200
+    resp_200.json.return_value = {"success": True, "result": {"text": "Hello"}}
+    mock_post.return_value = resp_200
+
+    accounts = [
+        {"index": 1, "account_id": "acct_one_1234567890", "api_key": "tok1_1234567890", "configured": True},
+        {"index": 2, "account_id": "acct_two_1234567890", "api_key": "tok2_1234567890", "configured": True},
+    ]
+    with patch("app.core.credential_manager.CredentialManager.get_cloudflare_accounts", return_value=accounts):
+        provider = CloudflareASRProvider(language="en")
+        provider.transcribe(mock_audio, 0.0, 1.0, preferred_account_index=2)
+        called_url = mock_post.call_args.args[0]
+        assert "acct_two_1234567890" in called_url
+

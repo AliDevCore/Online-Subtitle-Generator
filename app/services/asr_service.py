@@ -5,13 +5,16 @@ chronological merging, offset preservation, and SRT persistence.
 """
 
 from __future__ import annotations
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import logging
+import threading
 import uuid
 from pathlib import Path
-from typing import Optional, Callable, Any, List
+from typing import Optional, Callable, Any, List, Dict
 
 from app.core.audio_chunker import AudioChunker
 from app.core.config import CACHE_DIR
+from app.core.credential_manager import CredentialManager
 from app.core.database import Database
 from app.core.resource_controller import ResourceController
 from app.core.srt_parser import SRTParser
@@ -203,17 +206,35 @@ class ASRService:
                 )
                 self.db.update_job_status(job_id, JobStatus.TRANSCRIBING, extracted_audio_path=str(extracted_audio))
 
-                report(f"Splitting into {total_chunks} audio chunks (~{chunk_min_str} min each)...", 15)
+                cf_account_indices = [
+                    a["index"] for a in CredentialManager.get_cloudflare_accounts() if a.get("configured")
+                ] if provider_id == "cloudflare" else []
+                max_workers = min(total_chunks, max(1, len(cf_account_indices)), 6)
 
-                for idx, (actual_st, actual_end, rel_st, rel_end) in enumerate(chunk_specs, 1):
+                if max_workers > 1:
+                    report(
+                        f"Splitting into {total_chunks} audio chunks (~{chunk_min_str} min each) — "
+                        f"parallelizing across {max_workers} accounts...",
+                        15
+                    )
+                else:
+                    report(f"Splitting into {total_chunks} audio chunks (~{chunk_min_str} min each)...", 15)
+
+                db_lock = threading.Lock()
+                results_by_idx: Dict[int, List[SubtitleCue]] = {}
+
+                def _process_chunk(
+                    c_idx: int,
+                    actual_st: float,
+                    actual_end: float,
+                    rel_st: float,
+                    rel_end: float,
+                    preferred_acct: Optional[int]
+                ) -> tuple[int, List[SubtitleCue]]:
                     if cancel_token and getattr(cancel_token, "is_cancelled", False):
                         raise RuntimeError("Operation cancelled by user.")
 
                     chunk_dur = rel_end - rel_st
-                    percent = 15 + int((idx / total_chunks) * 70)
-                    report(f"Transcribing chunk {idx}/{total_chunks} [{actual_st/60.0:.2f}m - {actual_end/60.0:.2f}m]...", percent)
-
-                    # Slice sample-accurate window from master WAV and encode to MP3
                     chunk_audio = self.ffmpeg.slice_wav_to_mp3(
                         master_wav_path=extracted_audio,
                         rel_start_seconds=rel_st,
@@ -223,35 +244,76 @@ class ASRService:
                         channels=1,
                         cancel_token=cancel_token
                     )
-
-                    chunk_obj = AudioChunk(
-                        index=idx,
-                        file_path=str(chunk_audio),
-                        start_seconds=actual_st,
-                        end_seconds=actual_end,
-                        duration_seconds=chunk_dur,
-                        status="TRANSCRIBING"
-                    )
-
-                    chunk_sub = provider.transcribe(
-                        audio_path=chunk_audio,
-                        start_offset_seconds=actual_st,
-                        duration_seconds=chunk_dur,
-                        language=language,
-                        cancel_token=cancel_token
-                    )
-
-                    chunk_obj.status = "COMPLETED"
-                    chunk_obj.cues = chunk_sub.cues
-                    self.db.save_chunk(job_id, chunk_obj)
-                    chunk_cues_collection.append(chunk_sub.cues)
-
-                    # Cleanup chunk temp audio file
                     try:
-                        if chunk_audio.exists():
-                            chunk_audio.unlink()
-                    except Exception:
-                        pass
+                        chunk_obj = AudioChunk(
+                            index=c_idx,
+                            file_path=str(chunk_audio),
+                            start_seconds=actual_st,
+                            end_seconds=actual_end,
+                            duration_seconds=chunk_dur,
+                            status="TRANSCRIBING"
+                        )
+
+                        if preferred_acct is not None:
+                            chunk_sub = provider.transcribe(
+                                audio_path=chunk_audio,
+                                start_offset_seconds=actual_st,
+                                duration_seconds=chunk_dur,
+                                language=language,
+                                cancel_token=cancel_token,
+                                preferred_account_index=preferred_acct
+                            )
+                        else:
+                            chunk_sub = provider.transcribe(
+                                audio_path=chunk_audio,
+                                start_offset_seconds=actual_st,
+                                duration_seconds=chunk_dur,
+                                language=language,
+                                cancel_token=cancel_token
+                            )
+
+                        chunk_obj.status = "COMPLETED"
+                        chunk_obj.cues = chunk_sub.cues
+                        with db_lock:
+                            self.db.save_chunk(job_id, chunk_obj)
+                        return c_idx, chunk_sub.cues
+                    finally:
+                        try:
+                            if chunk_audio.exists():
+                                chunk_audio.unlink()
+                        except Exception:
+                            pass
+
+                if max_workers <= 1:
+                    for idx, (actual_st, actual_end, rel_st, rel_end) in enumerate(chunk_specs, 1):
+                        percent = 15 + int((idx / total_chunks) * 70)
+                        report(f"Transcribing chunk {idx}/{total_chunks} [{actual_st/60.0:.2f}m - {actual_end/60.0:.2f}m]...", percent)
+                        pref = cf_account_indices[0] if cf_account_indices else None
+                        c_idx, cues = _process_chunk(idx, actual_st, actual_end, rel_st, rel_end, pref)
+                        results_by_idx[c_idx] = cues
+                else:
+                    completed_count = 0
+                    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                        future_to_idx = {}
+                        for idx, (actual_st, actual_end, rel_st, rel_end) in enumerate(chunk_specs, 1):
+                            pref = cf_account_indices[(idx - 1) % len(cf_account_indices)]
+                            fut = executor.submit(_process_chunk, idx, actual_st, actual_end, rel_st, rel_end, pref)
+                            future_to_idx[fut] = idx
+
+                        try:
+                            for fut in as_completed(future_to_idx):
+                                c_idx, cues = fut.result()
+                                results_by_idx[c_idx] = cues
+                                completed_count += 1
+                                percent = 15 + int((completed_count / total_chunks) * 70)
+                                report(f"Transcribed chunk {completed_count}/{total_chunks} [parallel]...", percent)
+                        except Exception:
+                            for f in future_to_idx:
+                                f.cancel()
+                            raise
+
+                for idx in sorted(results_by_idx):
+                    chunk_cues_collection.append(results_by_idx[idx])
 
             # 5. Merge and reconcile overlapping chunks
             report("Merging cues and reconciling timestamps...", 85)

@@ -6,6 +6,7 @@ Features multi-account pool with automatic failover across up to 10 accounts on 
 from __future__ import annotations
 import json
 import logging
+import threading
 import time
 from pathlib import Path
 from typing import Optional, Tuple, Any, List, Dict
@@ -37,6 +38,7 @@ LANGUAGE_PROMPTS: Dict[str, str] = {
 }
 
 # Module-level sticky account index and cooldown tracking across chunks and files
+_ACCOUNT_LOCK = threading.Lock()
 _EXHAUSTED_UNTIL: Dict[int, float] = {}
 _INVALID_ACCOUNTS: set[int] = set()
 _ACTIVE_ACCOUNT_INDEX: int = get_active_account_index()
@@ -136,7 +138,8 @@ class CloudflareASRProvider(BaseASRProvider):
         self,
         audio_bytes: bytes,
         language: Optional[str] = None,
-        cancel_token: Optional[Any] = None
+        cancel_token: Optional[Any] = None,
+        preferred_account_index: Optional[int] = None
     ) -> Dict[str, Any]:
         """
         Execute Whisper transcription using the pool of configured Cloudflare accounts.
@@ -158,10 +161,12 @@ class CloudflareASRProvider(BaseASRProvider):
         if not all_accounts:
             raise ValueError("No valid Cloudflare accounts configured. Please add an account in Settings.")
 
-        # Re-order accounts so that _ACTIVE_ACCOUNT_INDEX is tried first (sticky rotation)
+        # Re-order accounts so that preferred_account_index (if provided) or _ACTIVE_ACCOUNT_INDEX is tried first
+        with _ACCOUNT_LOCK:
+            start_idx = preferred_account_index if preferred_account_index is not None else _ACTIVE_ACCOUNT_INDEX
         sorted_accounts = sorted(
             all_accounts,
-            key=lambda a: (0 if a["index"] == _ACTIVE_ACCOUNT_INDEX else (1 if a["index"] > _ACTIVE_ACCOUNT_INDEX else 2), a["index"])
+            key=lambda a: (0 if a["index"] == start_idx else (1 if a["index"] > start_idx else 2), a["index"])
         )
 
         cycle = 0
@@ -174,13 +179,18 @@ class CloudflareASRProvider(BaseASRProvider):
                     raise RuntimeError("Operation cancelled by user.")
 
                 idx = acct["index"]
-                if idx in _INVALID_ACCOUNTS:
-                    continue
-
-                # Check if account is still in cooldown
                 now = time.time()
-                if idx in _EXHAUSTED_UNTIL and now < _EXHAUSTED_UNTIL[idx]:
-                    logger.info(f"Skipping Cloudflare Account #{idx} (in quota cooldown for another {int(_EXHAUSTED_UNTIL[idx] - now)}s)...")
+                with _ACCOUNT_LOCK:
+                    if idx in _INVALID_ACCOUNTS:
+                        continue
+                    if idx in _EXHAUSTED_UNTIL and now < _EXHAUSTED_UNTIL[idx]:
+                        rem_cd = int(_EXHAUSTED_UNTIL[idx] - now)
+                        skip_cd = True
+                    else:
+                        rem_cd = 0
+                        skip_cd = False
+                if skip_cd:
+                    logger.info(f"Skipping Cloudflare Account #{idx} (in quota cooldown for another {rem_cd}s)...")
                     continue
 
                 acct_id = acct["account_id"]
@@ -231,10 +241,12 @@ class CloudflareASRProvider(BaseASRProvider):
                         continue
 
                     if data.get("success", False) or "result" in data:
-                        _ACTIVE_ACCOUNT_INDEX = idx  # Keep as sticky active account
-                        set_active_account_index(idx)
-                        if idx in _EXHAUSTED_UNTIL:
-                            del _EXHAUSTED_UNTIL[idx]
+                        with _ACCOUNT_LOCK:
+                            if preferred_account_index is None:
+                                _ACTIVE_ACCOUNT_INDEX = idx  # Keep as sticky active account
+                                set_active_account_index(idx)
+                            if idx in _EXHAUSTED_UNTIL:
+                                del _EXHAUSTED_UNTIL[idx]
                         if cancel_token and hasattr(cancel_token, "notify_rate_limit_cleared"):
                             try:
                                 cancel_token.notify_rate_limit_cleared("Cloudflare Workers AI")
@@ -246,7 +258,8 @@ class CloudflareASRProvider(BaseASRProvider):
                         err_msg = "; ".join(e.get("message", "") for e in errors) if errors else "Unknown API error"
                         if "neuron" in err_msg.lower() or "limit" in err_msg.lower():
                             logger.warning(f"Cloudflare Account #{idx} quota exhausted: {err_msg}")
-                            _EXHAUSTED_UNTIL[idx] = time.time() + 43200  # 12 hours cooldown (until daily quota reset)
+                            with _ACCOUNT_LOCK:
+                                _EXHAUSTED_UNTIL[idx] = time.time() + 43200  # 12 hours cooldown (until daily quota reset)
                             continue
                         else:
                             raise RuntimeError(f"Cloudflare error on Account #{idx}: {err_msg}")
@@ -254,15 +267,16 @@ class CloudflareASRProvider(BaseASRProvider):
                 # 2. Rate limit / Quota (429)
                 elif resp.status_code == 429:
                     logger.warning(f"Cloudflare Account #{idx} returned 429 Rate Limit / Quota Exceeded.")
-                    _EXHAUSTED_UNTIL[idx] = time.time() + 43200  # 12 hours cooldown (until daily quota reset)
+                    with _ACCOUNT_LOCK:
+                        _EXHAUSTED_UNTIL[idx] = time.time() + 43200  # 12 hours cooldown (until daily quota reset)
                     continue
 
                 # 3. Authentication failure (401 / 403)
                 elif resp.status_code in (401, 403):
                     logger.error(f"Cloudflare Account #{idx} authentication failed (HTTP {resp.status_code}).")
-                    _INVALID_ACCOUNTS.add(idx)
-                    # Check if all configured accounts are invalid
-                    valid_remaining = [a for a in all_accounts if a["index"] not in _INVALID_ACCOUNTS]
+                    with _ACCOUNT_LOCK:
+                        _INVALID_ACCOUNTS.add(idx)
+                        valid_remaining = [a for a in all_accounts if a["index"] not in _INVALID_ACCOUNTS]
                     if not valid_remaining:
                         raise RuntimeError(
                             f"Cloudflare Account #{idx} authentication failed (HTTP {resp.status_code}). "
@@ -327,7 +341,8 @@ class CloudflareASRProvider(BaseASRProvider):
         start_offset_seconds: float,
         duration_seconds: float,
         language: Optional[str] = None,
-        cancel_token: Optional[Any] = None
+        cancel_token: Optional[Any] = None,
+        preferred_account_index: Optional[int] = None
     ) -> SubtitleFile:
         valid, msg = self.validate_credentials()
         if not valid:
@@ -338,7 +353,12 @@ class CloudflareASRProvider(BaseASRProvider):
 
         target_lang = (language or self.language or "en").strip().lower()
         audio_bytes = audio_path.read_bytes()
-        result = self._execute_transcribe_with_account_pool(audio_bytes, language=target_lang, cancel_token=cancel_token)
+        result = self._execute_transcribe_with_account_pool(
+            audio_bytes,
+            language=target_lang,
+            cancel_token=cancel_token,
+            preferred_account_index=preferred_account_index
+        )
 
         # 1. High-precision word-level sentence and pause-aware segmentation
         words = result.get("words", [])
